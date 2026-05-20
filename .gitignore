@@ -1,0 +1,22 @@
+# 工具/编辑器
+.claude/
+__pycache__/
+*.pyc
+.DS_Store
+
+# 训练产物
+logs/
+results/
+
+# 各类临时输出
+*.log
+*.out
+*.aux
+
+# LaTeX 编译中间产物
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.toc
+*.bbl
+*.blg

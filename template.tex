@@ -1,0 +1,459 @@
+% !TEX program = xelatex
+\documentclass[UTF8,a4paper]{ctexart}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{caption}
+\geometry{margin=2.5cm}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\ctexset{
+  section = {
+    format = \Large\bfseries\raggedright
+  }
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  keywordstyle=\color{blue!70!black},
+  commentstyle=\color{gray},
+  frame=single,
+  framesep=4pt,
+}
+
+\title{格子游戏上的单智能体强化学习 \\ \large 个人项目报告（题目 3）}
+\author{姓名：秦艺铭}
+\date{学号：2200017821}
+
+\begin{document}
+\pagestyle{plain}
+\maketitle
+
+\begin{center}
+代码仓库：\url{https://github.com/Wakals/Single_Agent_RL}
+\end{center}
+
+% --------------------------------------------------------------------------- %
+\section{任务 1：MDP 形式化与环境分析}
+
+四个目标环境均来自 MiniGrid 的 Dynamic Obstacles 系列。在矩形格子内，
+智能体从一个固定角落（或在 Random-5x5 中随机选取的位置）出发，
+在四面墙和若干个随机游走的“障碍球”之间寻找位于右下角的绿色目标方块。
+按照题目要求，所有观测均经过 \texttt{SymbolicObsWrapper} 处理后再传入学习算法。
+下面分别讨论 MDP 的四个要素。
+
+\subsection{状态空间 $\mathcal{S}$}
+
+\texttt{SymbolicObsWrapper} 将整张网格转换为形状为 $(W,W,3)$ 的整数数组：
+通道 0、1 分别记录格子的 $x$、$y$ 坐标，通道 2 记录格子上的物体编号
+（$-1$ 为空，$2$ 为墙，$6$ 为障碍球，$8$ 为目标，$10$ 为智能体）。
+完整的 MDP 状态除这张地图外还应包含智能体当前的朝向
+$d \in \{0,1,2,3\}$，分别对应“向右/下/左/上”。
+值得注意的是，\texttt{SymbolicObsWrapper} 返回的是\emph{全图}快照，
+而非部分观测，因此外墙、目标、所有障碍球以及智能体自身的位置在观测中均可见。
+
+若将“某一时刻整张网格的内容”视作 MDP 状态，
+则内部可走格子有 $(W-2)^2$ 个，朝向有 4 种，
+$n_{\text{obs}}$ 个障碍球还需从其余内部格子中选择位置，
+理论状态数约为
+\begin{equation}
+|\mathcal{S}| \;\approx\; (W-2)^2 \cdot 4 \cdot \binom{(W-2)^2-2}{n_{\text{obs}}}.
+\label{eq:state-count}
+\end{equation}
+代入各环境的 $n_{\text{obs}}$ 即得表 \ref{tab:state-count} 中的估计。
+从 5x5 的几百级数直接跳到 16x16 的 $10^{15}$ 级，
+组合爆炸的来源不在于格子的位置数，
+而在于\textbf{障碍球在内部格子上的排列方式}。
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+环境 & 大小 $W$ & 内部格子 & $n_{\text{obs}}$ & 朝向 & $|\mathcal{S}|$（理论上界）\\
+\midrule
+5x5 / Random-5x5 & 5  & 9   & 2 & 4 & $9 \cdot 4 \cdot \binom{7}{2}    \approx 7.6\times10^{2}$ \\
+8x8              & 8  & 36  & 4 & 4 & $36 \cdot 4 \cdot \binom{34}{4}  \approx 6.7\times10^{6}$ \\
+16x16            & 16 & 196 & 8 & 4 & $196 \cdot 4 \cdot \binom{194}{8}\approx 4.2\times10^{15}$ \\
+\bottomrule
+\end{tabular}
+\caption{将“整张地图”视作 MDP 状态时的理论状态空间量级。Random-5x5 的状态数与 5x5 相同，其随机化仅影响初始分布，不影响状态空间本身。}
+\label{tab:state-count}
+\end{table}
+
+为了使表格 Q-learning 具有可行的实现，我们对状态进行了一次有损压缩，
+只保留 $(x,\,y,\,d,\,o_{\text{f}},\,o_{\ell},\,o_{r})$，即智能体的位置、朝向，
+以及正前、左、右三个相邻格子是否被障碍物或墙阻挡。
+压缩后的离散桶数为 $W^2 \cdot 4 \cdot 8$，
+对于 5x5/8x8/16x16 分别是 800、2048、8192，
+可以由一个 \texttt{dict} 完整存储。
+这一压缩的代价是丢失了远处障碍物的信息，
+将原始 MDP 退化为一个 POMDP，
+其影响将在第三节的实验中进一步分析。
+
+\subsection{动作空间 $\mathcal{A}$}
+
+Dynamic Obstacles 系列仅暴露三个离散动作，$\{0,1,2\}$ 分别表示左转、右转、前进。
+MiniGrid 中通用的“拾起 / 放下 / 开门 / 完成”动作虽然在动作空间中保留，
+但在本环境中不产生任何效果，调用后仅消耗一个 timestep。
+
+\subsection{奖励函数 $\mathcal{R}$}
+
+奖励函数是\textbf{稀疏}的，仅在终结时刻给出非零值：
+\begin{itemize}
+  \item 撞到障碍球：$r = -1$，episode 立即结束（\texttt{terminated=True}）；
+  \item 走到目标格：$r = 1 - 0.9 \cdot t / T_{\max}$，其中 $t$ 是当前已走过的步数，episode 结束；
+  \item 其它任何动作（撞墙原地不动、原地转向、空走）：$r = 0$。
+\end{itemize}
+撞墙不会结束 episode 也不给予奖励，这一点对策略学习有较大影响：
+它意味着“原地转向”在 episode 中不会受到任何即时信号的惩罚。
+这一性质会在 PPO 训练的讨论中进一步说明。
+
+\subsection{转移概率 $\mathcal{P}$}
+
+智能体自身的动力学是\textbf{确定的}：左转、右转更新 $d$，
+前进则更新位置（撞墙时原地不动，撞障碍球则 episode 终止）。
+但在每个 timestep 中，所有障碍球都会在邻域内随机移动一步，
+该随机过程\emph{独立}于智能体的动作。
+整体转移分布因此是一个混合分布：
+智能体部分为确定性，障碍球部分为随机性，二者相互独立。
+
+上述两个性质对算法的影响是关键的。
+首先，由于转移是随机的，同一个 $(s, a)$ 多次执行可能得到不同的 $s'$，
+表格方法在做 TD 更新时获得的是真实期望的一个含噪估计，
+长期更新中容易出现波动。
+其次，状态中存在动态部分（球的位置），但在状态压缩后并不可见，
+因此两次访问“同一压缩状态”时下一步的实际情况可能完全不同。
+这种状态混叠（state aliasing）会引入估计偏差。
+
+% --------------------------------------------------------------------------- %
+\section{任务 2：算法实现}
+
+两套算法均位于 \texttt{code/} 子目录下，从零实现，
+仅依赖 NumPy 和 PyTorch，不使用任何强化学习库。
+文件分工如下：
+\texttt{env\_utils.py} 处理环境构造与状态/特征编码，
+\texttt{q\_learning.py} 实现表格 Q-learning，
+\texttt{ppo.py} 实现 PPO-Clip + GAE，
+\texttt{run\_experiment.py} 是单条训练任务的命令行入口，
+\texttt{run\_all.sh} 通过 \texttt{xargs} 并行启动全部实验组合。
+
+\subsection{表格 Q-Learning}
+
+实现采用经典的 off-policy TD(0) 更新：
+\begin{equation}
+Q(s,a) \;\leftarrow\; Q(s,a) + \alpha\Big[\,r + \gamma \max_{a'} Q(s',a') - Q(s,a)\,\Big].
+\end{equation}
+行为策略采用 $\epsilon$-greedy：$\epsilon$ 从 1.0 线性退火至 0.05，
+退火长度为总训练步数的 50\%，之后维持在 0.05，保留一定的持续探索。
+Q 表使用 \texttt{dict} 按需创建，未访问过的 $(s,a)$ 默认值取 0。
+此处有一个容易被忽视的实现细节：
+truncation（agent 走到 $T_{\max}$ 仍未碰撞或到达目标）时
+\textbf{不应}将下一状态视为终止状态，否则 bootstrap 项会被错误地丢弃。
+代码中只在 \texttt{terminated=True} 时丢弃 $\gamma V(s')$，
+\texttt{truncated} 情形下仍保留 bootstrap。
+
+\subsection{PPO-Clip 与 GAE}
+
+Actor 与 Critic 各为一条独立的 MLP（两层 128 维，\texttt{tanh} 激活，正交初始化），
+共享同一份输入。我们将 \texttt{SymbolicObsWrapper} 返回的 $(W,W,3)$ 拆出物体通道，
+做 4 类 one-hot（墙/球/目标/agent）后展平，再拼接上 4 维朝向 one-hot。
+5x5 / 8x8 / 16x16 的输入维度因此分别为 104、260、1028。
+
+训练循环每 1024 步进行一次 rollout，使用 GAE-$\lambda$ 估计优势：
+\begin{equation}
+\hat{A}_t = \sum_{l=0}^{T-t-1} (\gamma\lambda)^l \delta_{t+l}, \qquad
+\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t),
+\end{equation}
+随后用剪切版替代目标进行优化：
+\begin{equation}
+L^{\text{CLIP}}(\theta) = \mathbb{E}_t\Big[\min\big(r_t(\theta)\hat{A}_t,\;
+\mathrm{clip}(r_t(\theta), 1-\varepsilon, 1+\varepsilon)\,\hat{A}_t\big)\Big],
+\end{equation}
+配合 0.5 倍 value-loss（同样做一层 clipping）与 0.01 倍熵正则项，
+执行 4 个 epoch 的 minibatch SGD（batch=128，Adam，lr=$3\!\times\!10^{-4}$）。
+优势在 minibatch 内做标准化，梯度裁剪阈值为 0.5。
+
+\paragraph{PPO 加 shaping。}
+在我们不加 shaping，而是单纯用环境奖励执行 PPO 的时候，
+结果会收敛到一个非常顽固的局部最优：
+策略收敛到“转圈”，只要不前进就不可能撞球、得到 $-1$，
+而 truncation 又只给 0 reward，对“躺平”不构成惩罚。
+因此我们在\textbf{训练损失里}做了两个修改：
+\begin{itemize}
+  \item 一个曼哈顿距离 shaping：$+0.1 \cdot (d_{t-1} - d_t)$，鼓励朝目标方向走；
+  \item 一个 step penalty：$-2/T_{\max}$，让“转到 timeout”累计出一个比成功还大的负回报。
+\end{itemize}
+两者只在 PPO 内部的训练 reward 里出现，
+\textbf{日志、画图、报告的所有 episode return 都仍然是原始 env reward}，
+这样 PPO 和 Q-learning 在同一把尺子下比较。
+
+\subsection{最大步数约束}
+
+两套训练循环均以“总 env step 数”作为预算上限，达到上限即终止。
+表 \ref{tab:hparams} 给出最终采用的预算和主要超参数。
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+& 5x5 & Random-5x5 & 8x8 & 16x16 \\
+\midrule
+$T_{\max}$（env step / ep）          & 100 & 100 & 256 & 1024 \\
+Q-learning 总 env steps              & 100k & 150k & 300k & 600k \\
+Q-learning $\alpha$ / $\gamma$ / $\epsilon_{\text{end}}$ & \multicolumn{4}{c}{$0.1$ / $0.99$ / $0.05$（线性退火占 50\%）}\\
+PPO 总 env steps                     & 100k & 150k & 300k & 500k \\
+PPO rollout / minibatch / epochs     & \multicolumn{4}{c}{$1024$ / $128$ / $4$}\\
+PPO lr / $\gamma$ / $\lambda$ / clip & \multicolumn{4}{c}{$3\!\times\!10^{-4}$ / $0.99$ / $0.95$ / $0.2$}\\
+PPO entropy / shape / step penalty   & \multicolumn{4}{c}{$0.01$ / $0.1$ / $2/T_{\max}$}\\
+\bottomrule
+\end{tabular}
+\caption{各环境下的训练预算与主要超参数。预算大致按 $T_{\max}$ 的比例放大：16x16 单条 episode 最长 1024 步，因此总训练步数也相应增加。}
+\label{tab:hparams}
+\end{table}
+
+% --------------------------------------------------------------------------- %
+\section{任务 3：实验评估与分析}
+
+每个 (algo, env) 组合用 3 个随机种子各跑一次。
+图 \ref{fig:curves} 给出四个环境上的学习曲线，
+实线为 3 个 seed 的均值，阴影为 $\pm 1$ 个标准差。
+横轴为真实的 env step 数，纵轴为\textbf{原始 env reward 下}的 episode return。
+表 \ref{tab:results} 汇总了最后 100 个 episode 的均值、训练时长，
+以及达到 80\% 成功率所需的步数。
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{figs/learning_curves_grid.png}
+\caption{四个 Dynamic Obstacles 环境上的学习曲线（3 seed 均值 $\pm 1$ std）。}
+\label{fig:curves}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{llccccc}
+\toprule
+环境 & 算法 & 成功率（tail 100） & Return（tail 100） & 训练时长（s） & 80\% 成功步数\\
+\midrule
+\multirow{2}{*}{5x5}        & Q   & $0.35 \pm 0.16$ & $-0.14 \pm 0.21$ & 25.6  & $45\,216$\\
+                            & PPO & $0.76 \pm 0.11$ & $+0.42 \pm 0.21$ & 86.7  & $49\,305$\\
+\midrule
+\multirow{2}{*}{Random-5x5} & Q   & $0.67 \pm 0.41$ & $+0.40 \pm 0.64$ & 41.0  & $49\,319$\\
+                            & PPO & $0.84 \pm 0.05$ & $+0.62 \pm 0.09$ & 122.5 & $26\,596$\\
+\midrule
+\multirow{2}{*}{8x8}        & Q   & $0.90 \pm 0.02$ & $+0.75 \pm 0.05$ & 78.7  & $133\,341$\\
+                            & PPO & $0.47 \pm 0.33$ & $+0.14 \pm 0.27$ & 241.2 & $225\,643$ (2/3 seeds)\\
+\midrule
+\multirow{2}{*}{16x16}      & Q   & $0.90 \pm 0.01$ & $+0.77 \pm 0.01$ & 183.7 & $345\,499$\\
+                            & PPO & $0.22 \pm 0.07$ & $-0.57 \pm 0.13$ & 465.1 & 三个 seed 均未达到\\
+\bottomrule
+\end{tabular}
+\caption{各环境上的最终性能。Return 越接近 $+1$ 越好；“80\% 成功步数”指首次出现连续 50 个 episode 成功率 $\ge 0.8$ 时所用的 env step 数（3 seed 平均）。最后一列空缺表示在给定预算内未达到该阈值。}
+\label{tab:results}
+\end{table}
+
+\subsection{学习曲线观察}
+
+整体来看，两种算法的相对表现并非随环境规模单调变化，
+而是按照环境的“难点类型”分为若干区段。
+
+\textbf{5x5。}两种算法均能学到一定水平，
+但表格 Q 的曲线在约 50k 步处达到峰值（return $\approx 0.7$），
+随后\textbf{出现明显回落}，最终稳定在 $-0.5$ 附近，3 个 seed 表现出相同的趋势；
+PPO 上升较慢，但收敛后稳定在 0.4 左右，未出现回落。
+我们认为这一回落与 \textsection 1.4 中讨论的两个性质密切相关：
+转移具有随机性，加上 $\epsilon$-greedy 保留 5\% 的随机动作，
+在仅有 $3 \times 3$ 内部格、障碍密度达 22\% 的紧凑空间内，
+任何一次“前进 + 球同时移动到该格”的组合都会产生一次 $-1$ 的更新。
+表格方法没有 replay buffer 或 target network 等平滑机制，
+TD 更新会将这类含噪的负向目标直接写入 Q 值，进而扰动整体策略。
+PPO 采用 rollout-then-update 的方式，对样本噪声有天然的平滑作用，
+因此稳定性更高。
+
+\textbf{Random-5x5。}PPO 在早期上升较快（约 20k 步即接近平台），
+随后稳定在 0.65 附近，3 个 seed 的曲线几乎重合。
+表格 Q 的均值曲线起伏较大：先上升到 0.5，再下降至 $-0.5$ 并维持 60k 步，
+之后在 130k 步附近再次上升。
+细看各 seed 的曲线会发现这条均值线掩盖了较大的内部差异：
+3 个 seed 中有 1 个最终仅达到 9\% 成功率（基本未学到有效策略），
+另 2 个最终成功率达到 94\% 和 98\%。
+均值约 0.67，但标准差高达 0.41。
+这一现象是表格方法在“初始分布也随机”环境中的典型表现：
+状态压缩抹平了起始位置的差异，
+表中同一项 $(x,y,d,o_*)$ 在不同起始下对应不同的最优动作，
+学习目标因此相互冲突。
+PPO 的神经网络通过函数近似将“位置”与“障碍布局”统一编码，
+对这种初始位置随机但任务结构相同的设定具有更好的泛化性，
+标准差仅为 0.05。
+
+\textbf{8x8。}表格 Q 自约 50k 步开始稳步上升，
+130k 步后冲到 0.75 平台并维持稳定，3 个 seed 的标准差仅为 0.02。
+PPO 收敛较慢，2 个 seed 在 200k 步附近才达到 0.7，
+另有 1 个 seed 始终停留在“能避免撞球但不能到达目标”的局部最优
+（最后 100 个 episode 成功率为 0），使整体均值下降至 0.47。
+这一对比反映出：
+当障碍密度较低时（8x8 为 $4/36 \approx 11\%$），
+“位置 + 3 格局部视野”的状态编码已足以支持一个简洁的策略，即
+向目标方向移动，遇到前方有障碍则转向，绕开后继续前进。
+表格方法只需覆盖到这一信息，便能在较少样本下达到稳定的高成功率。
+PPO 则需要从原始 one-hot 输入中学习出“距离”这一隐含概念
+并将其与价值函数对齐，因而收敛较慢。
+
+\textbf{16x16。}情况与 8x8 类似，但两种算法的差距更明显。
+表格 Q 在 320k 步附近从 $-1$ 上升至 $+0.75$ 并维持，
+3 个 seed 几乎重合（std $= 0.01$）；
+PPO 在 500k 步预算下仍未走出“避免碰撞但不到达目标”的局部解，
+成功率始终维持在约 22\%。
+导致 PPO 未收敛的主要原因是 PPO 输入维度上升至 1028，
+样本预算又限制在 500k 以内。
+按照题目要求，在给定预算内停止训练并对失败原因进行分析。
+我们预期在更大的训练预算下 PPO 可以收敛，但该实验未在本项目中进行。
+
+\subsection{维度灾难下表格 Q 的表现}
+
+理论状态空间从 5x5 的 $7.6\times 10^2$ 上升到 16x16 的 $4.2\times 10^{15}$，
+预期是 \textbf{表格 Q 在大网格上会因维度灾难而失败}。
+但在我们采用的状态压缩下，
+实际填入 \texttt{dict} 的 buckets 数始终不超过 8\,192
+（位置 + 朝向 + 局部 3 格 hazard），
+因此 \textbf{表的尺寸并不是瓶颈}，
+观测到的成功率反而是 16x16 最高（0.90），5x5 最低（0.35）。
+我们认为，决定最终表现的主要因素是以下两点：
+
+\begin{itemize}
+  \item \textbf{障碍密度}。5x5 为 $2/9 \approx 22\%$，16x16 仅为 $8/196 \approx 4\%$。
+        密度越高，每一步“撞球”的真实概率越大，
+        TD target 的负向噪声越频繁，Q 值越不稳定。
+        这与 5x5 曲线在峰值后的回落现象一致。
+  \item \textbf{学习预算与 episode 步长的匹配}。
+        16x16 的 $T_{\max}=1024$，单条 episode 较长，
+        一次成功的轨迹便可为整张表带回较多正向反馈；
+        加之总训练步数也按比例放大，表格法因此收敛较快。
+\end{itemize}
+
+经典论述中“格子越大表格法越差”的结论隐含了
+“状态空间不做先验压缩”这一前提。
+若保留全部障碍位置信息，
+5x5 的状态数约为 $9 \cdot 4 \cdot \binom{7}{2} \approx 760$，
+16x16 将达到 $4.2 \times 10^{15}$，
+这才是经典的维度灾难场景：
+表格根本无法被有效填充，访问稀疏度过高。
+本实验采用的状态压缩，本质上是以信息损失换取可计算性，
+代价是丢失非局部信息。
+该权衡在小尺寸（高密度）场景下成为劣势，
+在大尺寸（低密度）场景下则成为合适的折中。
+
+在训练时长方面（见表 \ref{tab:results}），
+Q-learning 的耗时近似正比于总 step 数：
+5x5 的 100k 步约 25 s，16x16 的 600k 步约 184 s。
+每步耗时基本一致，因为每个 step 仅涉及一次 dict lookup 与一次 TD 更新。
+在成功率上，除 5x5 因 \textsection 3.1 所述的策略震荡问题最低外，
+其余三个环境均达到 $\ge 0.67$，与曲线观察一致。
+
+\subsection{Random-5x5 上的泛化}
+
+这是本项目对比中最清晰的一个对比点。
+表格 Q 将“位置”作为状态的一部分，
+理论上需要在表中分别学到 9 个起始位置对应的 Q 值。
+实际 3 个 seed 中有 2 个达到了较高的成功率（94\%、98\%），
+另 1 个完全失败（9\%），均值 $0.67 \pm 0.41$。
+观察失败 seed 的 \texttt{success} rolling 曲线可知，
+该 seed 长期停留在“某些起始位置无法走出”的状态：
+在常见起始下学得较好，但对采样不足的起始位置仍执行近似随机动作。
+这反映出表格方法缺乏泛化能力的局限：
+位置 $(2,2)$ 与 $(2,1)$ 在 Q-table 中是\emph{完全独立}的两条记录，
+即使周围的障碍布局对称，二者也不会相互传递信息。
+
+PPO 的 3 个 seed 收敛到 0.79、0.83、0.90，平均 $0.84 \pm 0.05$。
+3 个 seed 均在 30k 步以内达到 80\% 成功率，
+约为表格 Q 的 49k 步的一半。
+神经网络从 one-hot 网格中将“距离目标”与“附近是否有球”
+泛化为连续函数，更适合“初始位置随机但任务结构相同”的设定。
+这一结果与项目要求中的隐含预期一致：
+在需要跨初始状态泛化的场景下，PPO 优于表格 Q。
+
+\subsection{样本效率与计算效率}
+
+表 \ref{tab:results} 中的“80\% 成功步数”是样本效率的代理指标，
+定义为首次出现连续 50 个 episode 成功率 $\ge 0.8$ 时所用的 env step 数。
+几个关键对比如下：
+
+\begin{itemize}
+  \item \textbf{Random-5x5}。PPO 仅需 26.6k 步，约为 Q 的 49.3k 的一半。
+        函数近似带来的泛化能力使每条样本能被反复利用。
+  \item \textbf{5x5 与 Random-5x5}。两种方法首次达到 80\% 的步数较为接近，
+        但表格 Q 在 5x5 上随后出现性能回落。
+        因此除“首次达到”外，还应关注“能否稳定维持”，
+        这是 PPO 的另一项优势。
+  \item \textbf{8x8 与 16x16}。表格 Q 在两环境上都早于 PPO 达到 80\%，
+        PPO 在 16x16 上则未能在预算内达到该阈值。
+        这一结果与上述 PPO 在大网格上收敛较慢的观察一致。
+\end{itemize}
+
+在墙钟时间方面，表格 Q 每 env step 约 0.3 ms
+（纯 Python 配合 NumPy 字典查询），
+PPO 每 env step 约 0.9 ms
+（包含网络前向计算、rollout buffer 维护与梯度更新）。
+因此在达到同等成功率的预算下，
+表格 Q 的墙钟时间通常更短：
+8x8 上 Q 用 79 s 即可达成 90\% 成功率，PPO 在 241 s 内仅达到 47\%。
+在 Random-5x5 这类以泛化为主导的场景下，
+PPO 所需的 env step 数较少，
+叠加每步约 0.6 ms 的额外开销后总耗时约 122 s，
+虽然仍高于 tabular 的 41 s，但其性能更稳定且最终成功率更高。
+
+% --------------------------------------------------------------------------- %
+\section{总结}
+
+综合上述实验，可得到以下几点观察：
+
+\begin{enumerate}
+\item 动态环境对表格法的主要挑战在于 TD 更新对转移噪声的稳健性，
+      而非状态表本身的存储规模。5x5 曲线的峰后回落是这一现象的直接体现。
+\item 维度灾难的出现以缺乏先验状态压缩为前提。
+      在原始观测上引入“位置 + 局部障碍”这类简单的状态压缩后，
+      表格法在 16x16 上仍可稳定达到 90\% 的成功率。
+      但需指出，这种成功是以牺牲非局部信息为代价的，
+      在障碍密度高的小网格上反而不利。
+\item PPO 的主要优势在于泛化能力。
+      Random-5x5 是 PPO 显著占优的环境，
+      根本原因在于随机化的起始位置使得表格方法难以复用经验。
+\item 在“稀疏奖励 + 安全的零回报”结构下，
+      PPO 容易陷入“原地转向”的局部最优。
+      引入 shaping 与 step penalty 是一种实用的训练技巧，
+      只要在评估时严格区分原始 reward 与 shaped reward，
+      该方案在方法论上是规范的。
+\item seed 间方差不可忽视。
+      8x8 上 PPO 有 1 个 seed 完全失败，
+      Random-5x5 上 tabular 有 1 个 seed 失败。
+      最终汇报需配合标准差进行解读，仅看均值会丢失重要信息。
+\end{enumerate}
+
+% --------------------------------------------------------------------------- %
+\section*{附录：仓库结构}
+
+\begin{lstlisting}
+solo_project/
+|-- project_instruction.pdf
+|-- template.tex            % 本报告源码
+|-- figs/                   % 学习曲线 PNG
+|-- code/
+|   |-- env_utils.py        % 环境 + 状态/特征编码
+|   |-- q_learning.py       % 表格 Q-learning
+|   |-- ppo.py              % PPO-Clip + GAE
+|   |-- run_experiment.py   % 单条训练任务的命令行入口
+|   |-- run_all.sh          % 24 个组合并行启动
+|   |-- plot_results.py     % 出曲线 + 指标 JSON
+|   |-- logs/               % 每条 run 的 stdout
+|   `-- results/            % 每条 run 的 npz + metrics.json
+\end{lstlisting}
+
+\end{document}
